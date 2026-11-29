@@ -502,6 +502,7 @@
 
   const OUTLET_NAMES = ['Mahebourge', 'Port Louis', 'Valentina'];
   let activeOutlet = localStorage.getItem('pos_active_outlet') || 'Mahebourge';
+  let shiftCloseInProgress = false;
 
   function normalizeOutletName(name) {
     const raw = String(name || '').trim();
@@ -529,6 +530,58 @@
     return `${baseKey}::${targetOutlet}`;
   }
 
+  function getShiftClosedAt(outletName = null) {
+    const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+    const raw = localStorage.getItem(outletKey('pos_shift_closed_at', targetOutlet));
+    const ts = Number(raw || 0);
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  function setShiftClosedAt(outletName = null, timestampMs = Date.now()) {
+    const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+    localStorage.setItem(outletKey('pos_shift_closed_at', targetOutlet), String(timestampMs));
+  }
+
+  function clearShiftClosedAt(outletName = null) {
+    const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+    localStorage.removeItem(outletKey('pos_shift_closed_at', targetOutlet));
+  }
+
+  function parseOrderTimestampMs(order) {
+    if (!order) return 0;
+    if (typeof order.createdAtMs === 'number' && Number.isFinite(order.createdAtMs)) {
+      return order.createdAtMs;
+    }
+    const candidate = order.created_at || order.timestamp || order.date || '';
+    if (!candidate) return 0;
+
+    // Handle DD/MM/YYYY, HH:MM:SS or DD/MM/YYYY HH:MM:SS
+    const slashMatch = String(candidate).trim().match(
+      /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+    );
+    if (slashMatch) {
+      const day = Number(slashMatch[1]);
+      const month = Number(slashMatch[2]) - 1;
+      const year = Number(slashMatch[3]);
+      const hour = Number(slashMatch[4] || 0);
+      const min = Number(slashMatch[5] || 0);
+      const sec = Number(slashMatch[6] || 0);
+      const dt = new Date(year, month, day, hour, min, sec).getTime();
+      if (!Number.isNaN(dt)) return dt;
+    }
+
+    const parsed = new Date(candidate).getTime();
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  function isOrderAfterShiftClose(order, targetOutlet) {
+    const closedAt = getShiftClosedAt(targetOutlet);
+    if (!closedAt) return true;
+    const orderMs = parseOrderTimestampMs(order);
+    if (!orderMs) return false;
+    return orderMs > closedAt;
+  }
+
   function getOutletJson(baseKey, fallback = [], outletName = null) {
     const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
     const key = outletKey(baseKey, targetOutlet);
@@ -547,6 +600,14 @@
     const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
     const key = outletKey(baseKey, targetOutlet);
     localStorage.setItem(key, JSON.stringify(value));
+  }
+
+  function isOrderForOutlet(order, targetOutlet) {
+    if (!order || !order.id) return false;
+    const normalizedTarget = normalizeOutletName(targetOutlet);
+    if (!order.outlet) return false;
+    if (normalizeOutletName(order.outlet) !== normalizedTarget) return false;
+    return isOrderAfterShiftClose(order, normalizedTarget);
   }
 
   function slugifyCategoryId(catName, idx = 0) {
@@ -674,7 +735,14 @@
   }
 
   function applyOutletViewState(targetOutlet, ordersArray) {
-    placedOrders = ordersArray;
+    const normalizedTarget = normalizeOutletName(targetOutlet);
+    const filteredOrders = (Array.isArray(ordersArray) ? ordersArray : [])
+      .filter(o => isOrderForOutlet(o, normalizedTarget))
+      .map(o => ({ ...o, outlet: normalizedTarget }));
+
+    if (getActiveOutlet() === normalizedTarget) {
+      placedOrders = filteredOrders;
+    }
     if (typeof renderPlacedOrders === 'function') renderPlacedOrders();
     if (selectedPlacedOrderId && typeof selectPlacedOrder === 'function') {
       selectPlacedOrder(selectedPlacedOrderId);
@@ -691,20 +759,33 @@
 
   async function loadOrdersFromSupabase(outletName = null) {
     const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+    if (shiftCloseInProgress) {
+      if (getActiveOutlet() === targetOutlet) {
+        applyOutletViewState(targetOutlet, []);
+      }
+      return;
+    }
+
     const localCurrent = getOutletJson('pos_placed_orders', [], targetOutlet)
-      .filter(loc => loc && loc.id && (!loc.outlet || normalizeOutletName(loc.outlet) === targetOutlet))
+      .filter(loc => isOrderForOutlet(loc, targetOutlet))
       .map(loc => ({ ...loc, outlet: targetOutlet }));
 
     try {
-      let { data, error } = await supabaseClient
+      const { data, error } = await supabaseClient
         .from('placed_orders')
         .select('*');
 
       if (!error && Array.isArray(data)) {
+        const hasOutletColumn = data.some(row => row && Object.prototype.hasOwnProperty.call(row, 'outlet') && row.outlet);
+
         const outletRows = data.filter(row => {
-          if (!row) return false;
-          if (!row.outlet) return targetOutlet === 'Valentina';
-          return normalizeOutletName(row.outlet) === targetOutlet;
+          if (!row || !row.id) return false;
+          if (!row.outlet) {
+            if (hasOutletColumn) return false;
+          } else if (normalizeOutletName(row.outlet) !== targetOutlet) {
+            return false;
+          }
+          return isOrderAfterShiftClose(row, targetOutlet);
         });
 
         const mappedById = new Map();
@@ -728,7 +809,7 @@
         });
 
         localCurrent.forEach(loc => {
-          if (loc && loc.id && !mappedById.has(String(loc.id))) {
+          if (loc && loc.id && !mappedById.has(String(loc.id)) && isOrderAfterShiftClose(loc, targetOutlet)) {
             mappedById.set(String(loc.id), { ...loc, outlet: targetOutlet });
           }
         });
@@ -752,6 +833,46 @@
     }
   }
 
+  async function deleteOutletOrdersFromSupabase(targetOutlet) {
+    const normalizedTarget = normalizeOutletName(targetOutlet);
+    try {
+      const { error: directErr } = await supabaseClient
+        .from('placed_orders')
+        .delete()
+        .eq('outlet', normalizedTarget);
+
+      if (directErr) {
+        console.warn('Direct outlet delete warning, falling back to ID match:', directErr.message);
+      }
+
+      const { data: remainingRows, error: fetchErr } = await supabaseClient
+        .from('placed_orders')
+        .select('id, outlet');
+
+      if (!fetchErr && Array.isArray(remainingRows)) {
+        const idsToDelete = remainingRows
+          .filter(row => {
+            if (!row || row.id === undefined || row.id === null) return false;
+            if (!row.outlet) return true;
+            return normalizeOutletName(row.outlet) === normalizedTarget;
+          })
+          .map(row => row.id);
+
+        if (idsToDelete.length > 0) {
+          const { error: batchDelErr } = await supabaseClient
+            .from('placed_orders')
+            .delete()
+            .in('id', idsToDelete);
+          if (batchDelErr) {
+            console.error('Error deleting matched order IDs from Supabase:', batchDelErr);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Exception deleting outlet orders from Supabase:', err);
+    }
+  }
+
   async function loadInventory(outletName = null) {
     const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
     const localData = getOutletJson('pos_store_inventory', [], targetOutlet);
@@ -761,7 +882,7 @@
     }
 
     try {
-      let { data, error } = await supabaseClient
+      const { data, error } = await supabaseClient
         .from('store_inventory')
         .select('*');
 
@@ -809,7 +930,7 @@
     if (attOutletEl) attOutletEl.value = activeOutlet;
 
     const currentLocalOrders = getOutletJson('pos_placed_orders', [], activeOutlet)
-      .filter(o => o && (!o.outlet || normalizeOutletName(o.outlet) === activeOutlet))
+      .filter(o => isOrderForOutlet(o, activeOutlet))
       .map(o => ({ ...o, outlet: activeOutlet }));
 
     dailyBatchLogs = getOutletJson('pos_daily_batch_logs', [], activeOutlet);
@@ -836,6 +957,7 @@
       loadCategoriesAndProductsFromSupabase();
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'placed_orders' }, () => {
+      if (shiftCloseInProgress) return;
       loadOrdersFromSupabase(getActiveOutlet());
     })
     .subscribe();
@@ -1595,16 +1717,13 @@
     let donutChartInstance = null;
     let showScreenReceipt = true;
     let placedOrders = getOutletJson('pos_placed_orders', []).filter(
-        o => o && (!o.outlet || normalizeOutletName(o.outlet) === getActiveOutlet())
+        o => isOrderForOutlet(o, getActiveOutlet())
     ).map(o => ({ ...o, outlet: getActiveOutlet() }));
     let cart = [];
     let orderSequenceNumber = parseInt(localStorage.getItem('pos_order_seq')) || 11;
     let deletedOrdersLog = JSON.parse(localStorage.getItem('pos_deleted_orders_log')) || { count: 0, quantity: 0, amount: 0 };
     let dailyBatchLogs = getOutletJson('pos_daily_batch_logs', []);
-    let historicalClosedDailySales = JSON.parse(localStorage.getItem('pos_historical_closed_daily_sales')) || [
-        { date: '2026-09-01', transactions: 12, revenue: 2150.00, methods: { Cash: 1500, Card: 400, Delivoo: 250 }, itemsSummary: {} },
-        { date: '2026-09-02', transactions: 15, revenue: 2840.00, methods: { Cash: 1800, Blink: 540, 'Hungry Dodo': 500 }, itemsSummary: {} }
-    ];
+    let historicalClosedDailySales = JSON.parse(localStorage.getItem('pos_historical_closed_daily_sales')) || [];
     let closedShiftRecords = JSON.parse(localStorage.getItem('pos_closed_shift_records')) || [];
 
     /* CATEGORIES MANAGEMENT SETUP */
@@ -2180,7 +2299,7 @@
             }
 
             placedOrders = getOutletJson('pos_placed_orders', [], activeOutlet).filter(
-                o => o && (!o.outlet || normalizeOutletName(o.outlet) === activeOutlet)
+                o => isOrderForOutlet(o, activeOutlet)
             ).map(o => ({ ...o, outlet: activeOutlet }));
             dailyBatchLogs = getOutletJson('pos_daily_batch_logs', [], activeOutlet);
             renderBatchPrepUI();
@@ -2243,18 +2362,24 @@
         }
         if (paneId === 'paneAdminStaff') renderStaffDirectory();
         if (paneId === 'paneDashboard') {
-            initSalesDonutChart();
             updateDashboardMetrics();
+            initSalesDonutChart();
             loadActiveOutletStaff();
-            loadOrdersFromSupabase(getActiveOutlet());
+            if (!shiftCloseInProgress) {
+                loadOrdersFromSupabase(getActiveOutlet());
+            }
         }
         if (paneId === 'paneRecon') {
             refreshReconData();
-            loadOrdersFromSupabase(getActiveOutlet());
+            if (!shiftCloseInProgress) {
+                loadOrdersFromSupabase(getActiveOutlet());
+            }
         }
         if (paneId === 'panePlacedOrders') {
             renderPlacedOrders();
-            loadOrdersFromSupabase(getActiveOutlet());
+            if (!shiftCloseInProgress) {
+                loadOrdersFromSupabase(getActiveOutlet());
+            }
         }
     }
 
@@ -2618,11 +2743,17 @@
     const GOOGLE_SHEET_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbyZY3DP6RcODUdYwtgGhEeS_TGmGDWahcG5EZkVRoS0QFzmqN5l_3PYZkkcu3-45Myo/exec";
 
     function getStoredSales(outletName = null) {
-        return getOutletJson('pos_daily_sales_history', [], normalizeOutletName(outletName || getActiveOutlet()));
+        const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+        return getOutletJson('pos_daily_sales_history', [], targetOutlet)
+            .filter(s => s && (!s.outlet || normalizeOutletName(s.outlet) === targetOutlet) && isOrderAfterShiftClose(s, targetOutlet));
     }
 
     function setStoredSales(salesArr, outletName = null) {
-        setOutletJson('pos_daily_sales_history', salesArr, normalizeOutletName(outletName || getActiveOutlet()));
+        const targetOutlet = normalizeOutletName(outletName || getActiveOutlet());
+        const scoped = (Array.isArray(salesArr) ? salesArr : [])
+            .filter(s => s && (!s.outlet || normalizeOutletName(s.outlet) === targetOutlet) && isOrderAfterShiftClose(s, targetOutlet))
+            .map(s => ({ ...s, outlet: targetOutlet }));
+        setOutletJson('pos_daily_sales_history', scoped, targetOutlet);
     }
 
     function getRecipeIngredients(productName, category) {
@@ -2691,7 +2822,13 @@
             return;
         }
 
+        const nowMs = Date.now();
         const currentOutletName = getActiveOutlet();
+        if (getShiftClosedAt(currentOutletName) >= nowMs) {
+            setShiftClosedAt(currentOutletName, nowMs - 1000);
+        }
+        shiftCloseInProgress = false;
+
         let salesHistory = getStoredSales(currentOutletName);
 
         const todayKey = new Date().toISOString().split('T')[0];
@@ -2741,6 +2878,7 @@
             cashier: cashierName,
             timestamp: new Date().toLocaleString(),
             date: timestamp,
+            createdAtMs: nowMs,
             items: snapshotItems,
             total: finalTotal,
             discountLabel: typeof activeDiscount !== 'undefined' && activeDiscount ? activeDiscount.label : null,
@@ -2752,9 +2890,9 @@
             outlet: currentOutletName
         };
 
-        let localOrders = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let localOrders = getOutletJson('pos_placed_orders', [], currentOutletName)
+            .filter(o => isOrderForOutlet(o, currentOutletName))
+            .map(o => ({ ...o, outlet: currentOutletName }));
         localOrders.push(newOrder);
         placedOrders = localOrders;
         setOutletJson('pos_placed_orders', placedOrders, currentOutletName);
@@ -2786,6 +2924,7 @@
             amount: finalTotal,
             itemsCount: totalQty,
             date: timestamp,
+            createdAtMs: nowMs,
             method: selectedMethod,
             paymentType: selectedMethod,
             items: snapshotItems,
@@ -2834,9 +2973,9 @@
         if (!container) return;
 
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName)
+            .filter(o => isOrderForOutlet(o, currentOutletName))
+            .map(o => ({ ...o, outlet: currentOutletName }));
         placedOrders = ordersList;
 
         if (ordersList.length === 0) {
@@ -2869,7 +3008,7 @@
     function selectPlacedOrder(orderId) {
         selectedPlacedOrderId = orderId;
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName);
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(o => isOrderForOutlet(o, currentOutletName));
         const ord = ordersList.find(o => o.id === orderId);
         if (!ord) return;
 
@@ -2910,7 +3049,7 @@
     async function setPaymentStatus(status) {
         if (!selectedPlacedOrderId) return;
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName);
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(o => isOrderForOutlet(o, currentOutletName));
         const ord = ordersList.find(o => o.id === selectedPlacedOrderId);
         if (ord) {
             ord.status = status;
@@ -2926,7 +3065,7 @@
     async function settleCurrentSelectedOrder(method) {
         if (!selectedPlacedOrderId) return;
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName);
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(o => isOrderForOutlet(o, currentOutletName));
         const ord = ordersList.find(o => o.id === selectedPlacedOrderId);
         if (ord) {
             ord.method = method;
@@ -2948,7 +3087,7 @@
             return;
         }
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName);
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(o => isOrderForOutlet(o, currentOutletName));
         const ord = ordersList.find(o => o.id === selectedPlacedOrderId);
         if (ord) {
             ord.status = 'PAID';
@@ -2975,7 +3114,7 @@
         const currentOutletName = getActiveOutlet();
         showModal("Cancel Order", `Are you sure you want to delete ${targetId}?`, true, async (confirm) => {
             if (confirm) {
-                let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName);
+                let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(o => isOrderForOutlet(o, currentOutletName));
                 ordersList = ordersList.filter(o => o.id !== targetId);
                 placedOrders = ordersList;
                 setOutletJson('pos_placed_orders', ordersList, currentOutletName);
@@ -3136,9 +3275,11 @@
     /* DAILY RECON REPORTS */
     function refreshReconData() {
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = shiftCloseInProgress
+            ? []
+            : getOutletJson('pos_placed_orders', [], currentOutletName)
+                .filter(o => isOrderForOutlet(o, currentOutletName))
+                .map(o => ({ ...o, outlet: currentOutletName }));
 
         const nowStr = new Date().toLocaleString();
         if (document.getElementById('reconTimestamp')) document.getElementById('reconTimestamp').innerText = nowStr;
@@ -3207,9 +3348,9 @@
 
     function printCombinedDailySalesReport() {
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName)
+            .filter(o => isOrderForOutlet(o, currentOutletName))
+            .map(o => ({ ...o, outlet: currentOutletName }));
 
         let dailySales = ordersList.filter(order => order.status === 'PAID' || order.paymentStatus === 'PAID').map(order => {
             let rawM = order.paymentType || order.paymentMethod || order.payment || order.payment_method || order.paymentMode || order.mode || order.type || order.method || 'Cash';
@@ -3317,9 +3458,9 @@
         let timeStr = now.toTimeString().split(' ')[0];
         let cashierName = getActiveStaffDisplayName();
 
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName)
+            .filter(o => isOrderForOutlet(o, currentOutletName))
+            .map(o => ({ ...o, outlet: currentOutletName }));
         let paidOrders = ordersList.filter(order => {
             let s = String(order.status || order.paymentStatus || '').toUpperCase();
             return s === 'PAID' || s === 'COMPLETED';
@@ -3463,7 +3604,7 @@
             showModal("Notice", "Please select an order from the list first.");
             return;
         }
-        let ordersList = getOutletJson('pos_placed_orders', [], getActiveOutlet());
+        let ordersList = getOutletJson('pos_placed_orders', [], getActiveOutlet()).filter(o => isOrderForOutlet(o, getActiveOutlet()));
         const ord = ordersList.find(o => o.id === selectedPlacedOrderId);
         if (ord) {
             await printThermalReceipt(ord);
@@ -3609,7 +3750,7 @@
     function approveCloseShiftAndPrintReport() {
         const currentOutletName = getActiveOutlet();
         const allOutletOrders = getOutletJson('pos_placed_orders', [], currentOutletName)
-            .filter(o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName))
+            .filter(o => isOrderForOutlet(o, currentOutletName))
             .map(o => ({ ...o, outlet: currentOutletName }));
 
         const paidOrders = allOutletOrders.filter(order => {
@@ -3628,6 +3769,10 @@
             true,
             async (confirmed) => {
                 if (!confirmed) return;
+
+                shiftCloseInProgress = true;
+                const closedTimestampMs = Date.now();
+                setShiftClosedAt(currentOutletName, closedTimestampMs);
 
                 const methodTotals = {
                     'Cash': 0,
@@ -3659,7 +3804,7 @@
                     grandTotal += amt;
                 });
 
-                const now = new Date();
+                const now = new Date(closedTimestampMs);
                 const dayName = now.toLocaleDateString('en-US', { weekday: 'long' });
                 const dateStr = now.toLocaleDateString('en-GB');
                 const timeStr = now.toTimeString().split(' ')[0];
@@ -3703,33 +3848,13 @@
                 dailyBatchLogs = [];
                 selectedPlacedOrderId = null;
 
-                localStorage.removeItem(outletKey('pos_daily_sales_history', currentOutletName));
-                localStorage.removeItem(outletKey('pos_placed_orders', currentOutletName));
-                localStorage.removeItem(outletKey('pos_daily_batch_logs', currentOutletName));
+                setOutletJson('pos_placed_orders', [], currentOutletName);
+                setOutletJson('pos_daily_sales_history', [], currentOutletName);
+                setOutletJson('pos_daily_batch_logs', [], currentOutletName);
+                localStorage.removeItem('pos_placed_orders');
+                localStorage.removeItem('pos_daily_sales_history');
                 localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
                 localStorage.removeItem(`pos_order_date::${currentOutletName}`);
-
-                try {
-                    const { data: cloudRows, error: fetchErr } = await supabaseClient
-                        .from('placed_orders')
-                        .select('id, outlet');
-
-                    if (!fetchErr && Array.isArray(cloudRows)) {
-                        const idsToDelete = cloudRows
-                            .filter(row => {
-                                if (!row || row.id === undefined || row.id === null) return false;
-                                if (!row.outlet) return currentOutletName === 'Valentina';
-                                return normalizeOutletName(row.outlet) === currentOutletName;
-                            })
-                            .map(row => row.id);
-
-                        for (const rowId of idsToDelete) {
-                            await supabaseClient.from('placed_orders').delete().eq('id', rowId);
-                        }
-                    }
-                } catch (err) {
-                    console.error('Error clearing outlet orders from Supabase:', err);
-                }
 
                 const headerEl = document.getElementById('selectedOrderDetailsHeader');
                 const itemsEl = document.getElementById('selectedOrderItemsTable');
@@ -3743,6 +3868,9 @@
                 if (typeof initSalesDonutChart === 'function') {
                     initSalesDonutChart();
                 }
+
+                await deleteOutletOrdersFromSupabase(currentOutletName);
+                shiftCloseInProgress = false;
 
                 showModal(
                     "Shift Closed",
@@ -3761,9 +3889,11 @@
             staffNameEl.innerText = `${baseName} (${currentOutletName})`;
         }
 
-        const ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        const ordersList = shiftCloseInProgress
+            ? []
+            : getOutletJson('pos_placed_orders', [], currentOutletName)
+                .filter(o => isOrderForOutlet(o, currentOutletName))
+                .map(o => ({ ...o, outlet: currentOutletName }));
         const pendingEl = document.getElementById('dashPendingCount');
         if (pendingEl) {
             pendingEl.innerText = ordersList.filter(o => {
@@ -3791,15 +3921,25 @@
     }
 
     function initSalesDonutChart() {
-        const ctx = document.getElementById('salesDonutChart')?.getContext('2d');
-        if (!ctx) return;
+        const canvas = document.getElementById('salesDonutChart');
+        const ctx = canvas?.getContext('2d');
+        if (!canvas || !ctx) return;
 
-        if (donutChartInstance) donutChartInstance.destroy();
+        const existingChart = Chart.getChart(canvas);
+        if (existingChart) {
+            existingChart.destroy();
+        }
+        if (donutChartInstance) {
+            donutChartInstance.destroy();
+            donutChartInstance = null;
+        }
 
         const currentOutletName = getActiveOutlet();
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName).filter(
-            o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName)
-        ).map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = shiftCloseInProgress
+            ? []
+            : getOutletJson('pos_placed_orders', [], currentOutletName)
+                .filter(o => isOrderForOutlet(o, currentOutletName))
+                .map(o => ({ ...o, outlet: currentOutletName }));
         let catTotals = {};
 
         ordersList.forEach(order => {
@@ -3807,7 +3947,7 @@
             if (s === 'PAID' || s === 'COMPLETED') {
                 if (order.items && Array.isArray(order.items)) {
                     order.items.forEach(i => {
-                        let catName = i.cat || 'OTHER';
+                        let catName = String(i.cat || i.category || 'OTHER').trim().toUpperCase();
                         let itemTotal = parseFloat(i.price || 0) * parseInt(i.qty || i.quantity || 1);
                         catTotals[catName] = (catTotals[catName] || 0) + itemTotal;
                     });
@@ -3815,7 +3955,7 @@
             }
         });
 
-        const labels = Object.keys(catTotals).length > 0 ? Object.keys(catTotals) : ['No Sales'];
+        const labels = Object.keys(catTotals).length > 0 ? Object.keys(catTotals) : [`No Sales (${currentOutletName})`];
         const data = Object.keys(catTotals).length > 0 ? Object.values(catTotals) : [1];
 
         donutChartInstance = new Chart(ctx, {
@@ -3823,13 +3963,15 @@
             data: {
                 labels: labels,
                 datasets: [{
+                    label: currentOutletName,
                     data: data,
-                    backgroundColor: ['#f59e0b', '#2563eb', '#16a34a', '#dc2626', '#9333ea', '#0284c7', '#d97706']
+                    backgroundColor: ['#f59e0b', '#2563eb', '#16a34a', '#dc2626', '#9333ea', '#0284c7', '#d97706', '#0d9488', '#e11d48', '#4f46e5']
                 }]
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
+                animation: false,
                 plugins: { legend: { position: 'bottom' } }
             }
         });
@@ -3840,28 +3982,24 @@
         showModal("Reset Sales Data", `Clear all sales & shift data for ${currentOutletName}?`, true, async (confirmed) => {
             if (!confirmed) return;
 
-            localStorage.removeItem(outletKey('pos_daily_sales_history', currentOutletName));
-            localStorage.removeItem(outletKey('pos_placed_orders', currentOutletName));
-            localStorage.removeItem(outletKey('pos_daily_batch_logs', currentOutletName));
+            shiftCloseInProgress = true;
+            setShiftClosedAt(currentOutletName, Date.now());
+
+            setOutletJson('pos_placed_orders', [], currentOutletName);
+            setOutletJson('pos_daily_sales_history', [], currentOutletName);
+            setOutletJson('pos_daily_batch_logs', [], currentOutletName);
+            localStorage.removeItem('pos_placed_orders');
+            localStorage.removeItem('pos_daily_sales_history');
+            localStorage.removeItem('pos_historical_closed_daily_sales');
+            localStorage.removeItem('pos_closed_shift_records');
             localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
             localStorage.removeItem(`pos_order_date::${currentOutletName}`);
 
             placedOrders = [];
             dailyBatchLogs = [];
+            historicalClosedDailySales = [];
+            closedShiftRecords = [];
             selectedPlacedOrderId = null;
-
-            try {
-                const { data: allRows } = await supabaseClient.from('placed_orders').select('id, outlet');
-                if (Array.isArray(allRows)) {
-                    for (const row of allRows) {
-                        if (!row.outlet || normalizeOutletName(row.outlet) === currentOutletName) {
-                            await supabaseClient.from('placed_orders').delete().eq('id', row.id);
-                        }
-                    }
-                }
-            } catch (e) {
-                console.error('Supabase outlet reset error:', e);
-            }
 
             const headerEl = document.getElementById('selectedOrderDetailsHeader');
             const itemsEl = document.getElementById('selectedOrderItemsTable');
@@ -3873,6 +4011,10 @@
             if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
             if (typeof renderBatchPrepUI === 'function') renderBatchPrepUI();
             if (typeof initSalesDonutChart === 'function') initSalesDonutChart();
+
+            await deleteOutletOrdersFromSupabase(currentOutletName);
+            shiftCloseInProgress = false;
+
             if (typeof renderAdminSalesRecords === 'function') {
                 renderAdminSalesRecords('daily');
             }
@@ -4133,7 +4275,8 @@
             }
 
             const currentOutletName = getActiveOutlet();
-            const rawOrders = getOutletJson('pos_placed_orders', [], currentOutletName);
+            const rawOrders = getOutletJson('pos_placed_orders', [], currentOutletName)
+                .filter(o => isOrderForOutlet(o, currentOutletName));
             const orderRows = (Array.isArray(rawOrders) ? rawOrders : [])
                 .filter(o => o && o.id)
                 .map(o => ({
@@ -4161,6 +4304,7 @@
                 if (ordErr) throw new Error('Orders error: ' + ordErr.message);
             }
 
+            shiftCloseInProgress = false;
             await loadOrdersFromSupabase(currentOutletName);
 
             showModal(
