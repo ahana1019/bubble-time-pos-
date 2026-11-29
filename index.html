@@ -3699,7 +3699,6 @@
                 syncShiftToGoogleSheets(sheetPayload);
                 generateClosingShiftReport();
 
-                // Clear all shift & sales data for the active outlet for tomorrow
                 placedOrders = [];
                 dailyBatchLogs = [];
                 selectedPlacedOrderId = null;
@@ -3710,7 +3709,6 @@
                 localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
                 localStorage.removeItem(`pos_order_date::${currentOutletName}`);
 
-                // Delete this outlet's orders from Supabase so other devices don't pull them back
                 try {
                     const { data: cloudRows, error: fetchErr } = await supabaseClient
                         .from('placed_orders')
@@ -3733,7 +3731,6 @@
                     console.error('Error clearing outlet orders from Supabase:', err);
                 }
 
-                // Reset UI across all views for the active outlet
                 const headerEl = document.getElementById('selectedOrderDetailsHeader');
                 const itemsEl = document.getElementById('selectedOrderItemsTable');
                 if (headerEl) headerEl.innerHTML = '<p style="color: #94a3b8; font-size: 0.85rem;">Select an order from the left to view details and settlement status.</p>';
