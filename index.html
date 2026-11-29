@@ -552,29 +552,39 @@
     if (typeof order.createdAtMs === 'number' && Number.isFinite(order.createdAtMs)) {
       return order.createdAtMs;
     }
-    const candidate = order.created_at || order.timestamp || order.date || '';
-    if (!candidate) return 0;
+    const candidates = [order.created_at, order.timestamp, order.date];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const str = String(candidate).trim();
+      // Handle DD/MM/YYYY, HH:MM:SS or DD/MM/YYYY HH:MM:SS
+      const slashMatch = str.match(
+        /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+      );
+      if (slashMatch) {
+        const day = Number(slashMatch[1]);
+        const month = Number(slashMatch[2]) - 1;
+        const year = Number(slashMatch[3]);
+        const hour = Number(slashMatch[4] || 0);
+        const min = Number(slashMatch[5] || 0);
+        const sec = Number(slashMatch[6] || 0);
+        const dt = new Date(year, month, day, hour, min, sec).getTime();
+        if (!Number.isNaN(dt)) return dt;
+      }
 
-    // Handle DD/MM/YYYY, HH:MM:SS or DD/MM/YYYY HH:MM:SS
-    const slashMatch = String(candidate).trim().match(
-      /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
-    );
-    if (slashMatch) {
-      const day = Number(slashMatch[1]);
-      const month = Number(slashMatch[2]) - 1;
-      const year = Number(slashMatch[3]);
-      const hour = Number(slashMatch[4] || 0);
-      const min = Number(slashMatch[5] || 0);
-      const sec = Number(slashMatch[6] || 0);
-      const dt = new Date(year, month, day, hour, min, sec).getTime();
-      if (!Number.isNaN(dt)) return dt;
+      const parsed = new Date(str).getTime();
+      if (!Number.isNaN(parsed)) return parsed;
     }
+    return 0;
+  }
 
-    const parsed = new Date(candidate).getTime();
-    return Number.isNaN(parsed) ? 0 : parsed;
+  function isOrderClosedStatus(order) {
+    if (!order) return true;
+    const s = String(order.status || order.paymentStatus || '').trim().toUpperCase();
+    return s === 'CLOSED' || s === 'ARCHIVED' || s === 'CANCELLED' || s === 'DELETED';
   }
 
   function isOrderAfterShiftClose(order, targetOutlet) {
+    if (isOrderClosedStatus(order)) return false;
     const closedAt = getShiftClosedAt(targetOutlet);
     if (!closedAt) return true;
     const orderMs = parseOrderTimestampMs(order);
@@ -604,10 +614,50 @@
 
   function isOrderForOutlet(order, targetOutlet) {
     if (!order || !order.id) return false;
+    if (isOrderClosedStatus(order)) return false;
     const normalizedTarget = normalizeOutletName(targetOutlet);
     if (!order.outlet) return false;
     if (normalizeOutletName(order.outlet) !== normalizedTarget) return false;
     return isOrderAfterShiftClose(order, normalizedTarget);
+  }
+
+  async function syncShiftCloseMarkerToCloud(targetOutlet, closedTimestampMs) {
+    const normalizedTarget = normalizeOutletName(targetOutlet);
+    const markerUser = `__SHIFT_CLOSE__${normalizedTarget}`;
+    try {
+      await supabaseClient
+        .from('staff_presence')
+        .upsert({
+          username: markerUser,
+          staff_name: `Shift Closed (${normalizedTarget})`,
+          outlet: normalizedTarget,
+          status: 'SHIFT_CLOSED',
+          updated_at: new Date(closedTimestampMs).toISOString()
+        }, { onConflict: 'username' });
+    } catch (e) {
+      console.warn('Shift close cloud marker sync warning:', e);
+    }
+  }
+
+  async function fetchCloudShiftCloseMs(targetOutlet) {
+    const normalizedTarget = normalizeOutletName(targetOutlet);
+    const markerUser = `__SHIFT_CLOSE__${normalizedTarget}`;
+    try {
+      const { data, error } = await supabaseClient
+        .from('staff_presence')
+        .select('updated_at, status')
+        .eq('username', markerUser)
+        .maybeSingle();
+
+      if (!error && data && data.updated_at) {
+        const cloudMs = new Date(data.updated_at).getTime();
+        if (!Number.isNaN(cloudMs) && cloudMs > getShiftClosedAt(normalizedTarget)) {
+          setShiftClosedAt(normalizedTarget, cloudMs);
+          return cloudMs;
+        }
+      }
+    } catch (e) {}
+    return getShiftClosedAt(normalizedTarget);
   }
 
   function slugifyCategoryId(catName, idx = 0) {
@@ -766,6 +816,8 @@
       return;
     }
 
+    await fetchCloudShiftCloseMs(targetOutlet);
+
     const localCurrent = getOutletJson('pos_placed_orders', [], targetOutlet)
       .filter(loc => isOrderForOutlet(loc, targetOutlet))
       .map(loc => ({ ...loc, outlet: targetOutlet }));
@@ -776,26 +828,24 @@
         .select('*');
 
       if (!error && Array.isArray(data)) {
-        const hasOutletColumn = data.some(row => row && Object.prototype.hasOwnProperty.call(row, 'outlet') && row.outlet);
-
         const outletRows = data.filter(row => {
           if (!row || !row.id) return false;
-          if (!row.outlet) {
-            if (hasOutletColumn) return false;
-          } else if (normalizeOutletName(row.outlet) !== targetOutlet) {
-            return false;
-          }
+          if (isOrderClosedStatus(row)) return false;
+          // Strictly require matching outlet so untagged rows never duplicate across Mahebourge & Port Louis
+          if (!row.outlet) return false;
+          if (normalizeOutletName(row.outlet) !== targetOutlet) return false;
           return isOrderAfterShiftClose(row, targetOutlet);
         });
 
         const mappedById = new Map();
         outletRows.forEach(row => {
-          const rowOutlet = row.outlet ? normalizeOutletName(row.outlet) : targetOutlet;
+          const rowOutlet = normalizeOutletName(row.outlet);
           mappedById.set(String(row.id), {
             id: String(row.id),
             cashier: row.cashier || 'Staff',
             timestamp: row.timestamp || '',
             date: row.timestamp || '',
+            created_at: row.created_at || null,
             items: Array.isArray(row.items) ? row.items : [],
             total: Number(row.total ?? 0),
             discountLabel: row.discount_label || null,
@@ -836,6 +886,13 @@
   async function deleteOutletOrdersFromSupabase(targetOutlet) {
     const normalizedTarget = normalizeOutletName(targetOutlet);
     try {
+      // 1. Mark matching orders CLOSED first so even if DELETE is restricted by RLS, no device ever loads them as active sales
+      await supabaseClient
+        .from('placed_orders')
+        .update({ status: 'CLOSED' })
+        .eq('outlet', normalizedTarget);
+
+      // 2. Also attempt physical deletion of rows for this outlet (and any legacy null-outlet rows)
       const { error: directErr } = await supabaseClient
         .from('placed_orders')
         .delete()
@@ -859,6 +916,11 @@
           .map(row => row.id);
 
         if (idsToDelete.length > 0) {
+          await supabaseClient
+            .from('placed_orders')
+            .update({ status: 'CLOSED' })
+            .in('id', idsToDelete);
+
           const { error: batchDelErr } = await supabaseClient
             .from('placed_orders')
             .delete()
@@ -2426,7 +2488,9 @@
         try {
             const localMap = JSON.parse(localStorage.getItem('pos_local_staff_presence') || '{}');
             Object.values(localMap).forEach(row => {
-                if (row && row.username) mergedByUser.set(String(row.username), row);
+                if (row && row.username && !String(row.username).startsWith('__SHIFT_CLOSE__')) {
+                    mergedByUser.set(String(row.username), row);
+                }
             });
         } catch (e) {}
 
@@ -2439,7 +2503,7 @@
             if (!error && Array.isArray(data)) {
                 data.forEach(row => {
                     const key = row.username || row.staff_name || row.name;
-                    if (row && key) {
+                    if (row && key && !String(key).startsWith('__SHIFT_CLOSE__')) {
                         mergedByUser.set(String(key), {
                             ...row,
                             username: String(key),
@@ -2490,6 +2554,9 @@
         .channel('public:staff_presence_live')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_presence' }, () => {
             loadActiveOutletStaff();
+            if (!shiftCloseInProgress) {
+                loadOrdersFromSupabase(getActiveOutlet());
+            }
         })
         .subscribe();
 
@@ -2846,7 +2913,8 @@
         }
         localStorage.setItem(seqNumKey, orderSeq);
 
-        const orderId = 'ORD-' + datePrefix + String(orderSeq).padStart(3, '0');
+        const outletCode = currentOutletName === 'Valentina' ? 'V' : (currentOutletName === 'Port Louis' ? 'P' : 'M');
+        const orderId = 'ORD-' + outletCode + datePrefix + String(orderSeq).padStart(3, '0');
         const timestamp = new Date().toLocaleString('en-GB');
 
         let total = 0;
@@ -2876,7 +2944,7 @@
         const newOrder = {
             id: orderId,
             cashier: cashierName,
-            timestamp: new Date().toLocaleString(),
+            timestamp: new Date().toISOString(),
             date: timestamp,
             createdAtMs: nowMs,
             items: snapshotItems,
@@ -2924,6 +2992,7 @@
             amount: finalTotal,
             itemsCount: totalQty,
             date: timestamp,
+            timestamp: new Date().toISOString(),
             createdAtMs: nowMs,
             method: selectedMethod,
             paymentType: selectedMethod,
@@ -3023,7 +3092,7 @@
                 <div style="font-size:0.8rem; color:#64748b;">
                     <strong>Outlet:</strong> ${normalizeOutletName(ord.outlet || currentOutletName)}<br>
                     <strong>Cashier:</strong> ${ord.cashier || getActiveStaffDisplayName()}<br>
-                    <strong>Time:</strong> ${ord.timestamp || ''}<br>
+                    <strong>Time:</strong> ${ord.date || ord.timestamp || ''}<br>
                     <strong>Payment:</strong> ${ord.method || 'Cash'} (${ord.status})
                 </div>
             `;
@@ -3119,6 +3188,7 @@
                 placedOrders = ordersList;
                 setOutletJson('pos_placed_orders', ordersList, currentOutletName);
                 try {
+                    await supabaseClient.from('placed_orders').update({ status: 'DELETED' }).eq('id', String(targetId));
                     await supabaseClient.from('placed_orders').delete().eq('id', String(targetId));
                 } catch (e) {}
                 selectedPlacedOrderId = null;
@@ -3451,18 +3521,21 @@
         else showModal("QBC Daily Report", rText);
     }
 
-    function generateClosingShiftReport() {
-        const currentOutletName = getActiveOutlet();
+    function generateClosingShiftReport(snapshotOrders = null, outletOverride = null) {
+        const currentOutletName = normalizeOutletName(outletOverride || getActiveOutlet());
         let now = new Date();
         let dateStr = now.toLocaleDateString('en-GB');
         let timeStr = now.toTimeString().split(' ')[0];
         let cashierName = getActiveStaffDisplayName();
 
-        let ordersList = getOutletJson('pos_placed_orders', [], currentOutletName)
-            .filter(o => isOrderForOutlet(o, currentOutletName))
-            .map(o => ({ ...o, outlet: currentOutletName }));
+        let ordersList = Array.isArray(snapshotOrders)
+            ? snapshotOrders
+            : getOutletJson('pos_placed_orders', [], currentOutletName)
+                .filter(o => isOrderForOutlet(o, currentOutletName))
+                .map(o => ({ ...o, outlet: currentOutletName }));
+
         let paidOrders = ordersList.filter(order => {
-            let s = String(order.status || order.paymentStatus || '').toUpperCase();
+            let s = String(order.status || order.paymentStatus || 'PAID').toUpperCase();
             return s === 'PAID' || s === 'COMPLETED';
         });
 
@@ -3475,18 +3548,18 @@
         let totalCrepe = 0;
 
         paidOrders.forEach(order => {
-            let orderTotal = parseFloat(order.total) || 0;
+            let orderTotal = parseFloat(order.total || order.subtotal || order.amount || 0) || 0;
             grandTotal += orderTotal;
 
-            let pMethod = (order.paymentMethod || order.method || 'Cash').trim();
+            let pMethod = (order.paymentMethod || order.method || order.paymentType || 'Cash').trim();
             pMethod = pMethod.charAt(0).toUpperCase() + pMethod.slice(1).toLowerCase();
             paymentTotals[pMethod] = (paymentTotals[pMethod] || 0) + orderTotal;
 
             if (order.items && Array.isArray(order.items)) {
                 order.items.forEach(item => {
                     let name = (item.name || '').toLowerCase();
-                    let cat = (item.cat || '').toLowerCase();
-                    let qty = parseInt(item.quantity || item.qty || 1, 10);
+                    let cat = (item.cat || item.category || '').toLowerCase();
+                    let qty = parseInt(item.quantity || item.qty || 1, 10) || 1;
 
                     if (cat.includes('milk tea') || cat.includes('mojito') || cat.includes('milkshake') ||
                         cat.includes('signature chewy') || cat.includes('fruits tea') || cat.includes('milk series') ||
@@ -3753,12 +3826,12 @@
             .filter(o => isOrderForOutlet(o, currentOutletName))
             .map(o => ({ ...o, outlet: currentOutletName }));
 
-        const paidOrders = allOutletOrders.filter(order => {
+        const paidOrdersSnapshot = allOutletOrders.filter(order => {
             const s = String(order.status || order.paymentStatus || '').toUpperCase();
             return s === 'PAID' || s === 'COMPLETED';
         });
 
-        if (paidOrders.length === 0 && allOutletOrders.length === 0) {
+        if (paidOrdersSnapshot.length === 0 && allOutletOrders.length === 0) {
             showModal("Notice", `No transactions to close for this shift at ${currentOutletName}.`);
             return;
         }
@@ -3770,6 +3843,10 @@
             async (confirmed) => {
                 if (!confirmed) return;
 
+                // 1. Print/show the closing shift report FIRST using the captured snapshot BEFORE clearing orders
+                generateClosingShiftReport(paidOrdersSnapshot, currentOutletName);
+
+                // 2. Lock and mark shift closed for this outlet
                 shiftCloseInProgress = true;
                 const closedTimestampMs = Date.now();
                 setShiftClosedAt(currentOutletName, closedTimestampMs);
@@ -3786,7 +3863,7 @@
 
                 let grandTotal = 0;
 
-                paidOrders.forEach(order => {
+                paidOrdersSnapshot.forEach(order => {
                     const rawM = order.method || order.paymentType || order.paymentMethod || 'Cash';
                     const mStr = String(rawM).toLowerCase();
                     let m = 'Cash';
@@ -3818,7 +3895,7 @@
                         time: timeStr,
                         outlet: currentOutletName,
                         cashier: cashierName,
-                        transactionsCount: paidOrders.length,
+                        transactionsCount: paidOrdersSnapshot.length,
                         methodTotals,
                         totalSales: grandTotal
                     });
@@ -3842,8 +3919,8 @@
                 };
 
                 syncShiftToGoogleSheets(sheetPayload);
-                generateClosingShiftReport();
 
+                // 3. Clear all local & outlet storage for this outlet
                 placedOrders = [];
                 dailyBatchLogs = [];
                 selectedPlacedOrderId = null;
@@ -3869,13 +3946,10 @@
                     initSalesDonutChart();
                 }
 
+                // 4. Sync shift closure marker + close/delete orders in Supabase so all devices reset to Rs 0.00
+                await syncShiftCloseMarkerToCloud(currentOutletName, closedTimestampMs);
                 await deleteOutletOrdersFromSupabase(currentOutletName);
                 shiftCloseInProgress = false;
-
-                showModal(
-                    "Shift Closed",
-                    `Shift closed for ${currentOutletName}.\nTotal Closed: Rs ${grandTotal.toFixed(2)}\nAll sales, recon totals, orders, and batch logs are cleared for tomorrow.`
-                );
             }
         );
     }
@@ -3983,7 +4057,8 @@
             if (!confirmed) return;
 
             shiftCloseInProgress = true;
-            setShiftClosedAt(currentOutletName, Date.now());
+            const closedTimestampMs = Date.now();
+            setShiftClosedAt(currentOutletName, closedTimestampMs);
 
             setOutletJson('pos_placed_orders', [], currentOutletName);
             setOutletJson('pos_daily_sales_history', [], currentOutletName);
@@ -4012,6 +4087,7 @@
             if (typeof renderBatchPrepUI === 'function') renderBatchPrepUI();
             if (typeof initSalesDonutChart === 'function') initSalesDonutChart();
 
+            await syncShiftCloseMarkerToCloud(currentOutletName, closedTimestampMs);
             await deleteOutletOrdersFromSupabase(currentOutletName);
             shiftCloseInProgress = false;
 
