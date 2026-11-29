@@ -598,7 +598,7 @@
 
   async function syncOrderToSupabase(orderObj, outletName = null) {
     try {
-      if (!orderObj || !orderObj.id) return;
+      if (!orderObj || !orderObj.id) return false;
       const targetOutlet = normalizeOutletName(orderObj.outlet || outletName || getActiveOutlet());
       const row = {
         id: String(orderObj.id),
@@ -2294,8 +2294,7 @@
 
     async function loadActiveOutletStaff() {
         const container = document.getElementById('activeOutletStaffList');
-        if (!container) return;
-
+        const dashStaffEl = document.getElementById('dashStaffName');
         const currentOutletName = getActiveOutlet();
         const mergedByUser = new Map();
 
@@ -2335,6 +2334,16 @@
             const st = String(row.status || '').toUpperCase();
             return st === 'LOGGED_IN' || st === 'CLOCK IN' || st === 'CLOCKED IN' || st === 'BREAK IN' || st === 'BREAK OUT';
         });
+
+        if (dashStaffEl) {
+            if (activeStaff.length > 0) {
+                dashStaffEl.innerText = activeStaff.map(s => s.staff_name || s.username).join(', ');
+            } else {
+                dashStaffEl.innerText = `No active staff (${currentOutletName})`;
+            }
+        }
+
+        if (!container) return;
 
         if (activeStaff.length === 0) {
             container.innerHTML = `<span style="color:#94a3b8;">No non-admin staff currently active at ${currentOutletName}.</span>`;
@@ -3597,157 +3606,155 @@
         });
     }
 
-function approveCloseShiftAndPrintReport() {
-    const currentOutletName = getActiveOutlet();
-    const allOutletOrders = getOutletJson('pos_placed_orders', [], currentOutletName)
-        .filter(o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName))
-        .map(o => ({ ...o, outlet: currentOutletName }));
+    function approveCloseShiftAndPrintReport() {
+        const currentOutletName = getActiveOutlet();
+        const allOutletOrders = getOutletJson('pos_placed_orders', [], currentOutletName)
+            .filter(o => o && (!o.outlet || normalizeOutletName(o.outlet) === currentOutletName))
+            .map(o => ({ ...o, outlet: currentOutletName }));
 
-    const paidOrders = allOutletOrders.filter(order => {
-        const s = String(order.status || order.paymentStatus || '').toUpperCase();
-        return s === 'PAID' || s === 'COMPLETED';
-    });
+        const paidOrders = allOutletOrders.filter(order => {
+            const s = String(order.status || order.paymentStatus || '').toUpperCase();
+            return s === 'PAID' || s === 'COMPLETED';
+        });
 
-    if (paidOrders.length === 0 && allOutletOrders.length === 0) {
-        showModal("Notice", `No transactions to close for this shift at ${currentOutletName}.`);
-        return;
-    }
+        if (paidOrders.length === 0 && allOutletOrders.length === 0) {
+            showModal("Notice", `No transactions to close for this shift at ${currentOutletName}.`);
+            return;
+        }
 
-    showModal(
-        "Approve & Close Shift",
-        `Close the entire shift for ${currentOutletName} and clear all shift data for tomorrow?`,
-        true,
-        async (confirmed) => {
-            if (!confirmed) return;
+        showModal(
+            "Approve & Close Shift",
+            `Close the entire shift for ${currentOutletName} and clear all sales & shift data for tomorrow?`,
+            true,
+            async (confirmed) => {
+                if (!confirmed) return;
 
-            const methodTotals = {
-                'Cash': 0,
-                'Card': 0,
-                'Juice': 0,
-                'MyT Money': 0,
-                'Blink': 0,
-                'Delivoo': 0,
-                'Hungry Dodo': 0
-            };
+                const methodTotals = {
+                    'Cash': 0,
+                    'Card': 0,
+                    'Juice': 0,
+                    'MyT Money': 0,
+                    'Blink': 0,
+                    'Delivoo': 0,
+                    'Hungry Dodo': 0
+                };
 
-            let grandTotal = 0;
+                let grandTotal = 0;
 
-            paidOrders.forEach(order => {
-                const rawM = order.method || order.paymentType || order.paymentMethod || 'Cash';
-                const mStr = String(rawM).toLowerCase();
-                let m = 'Cash';
+                paidOrders.forEach(order => {
+                    const rawM = order.method || order.paymentType || order.paymentMethod || 'Cash';
+                    const mStr = String(rawM).toLowerCase();
+                    let m = 'Cash';
 
-                if (mStr.includes("blink")) m = "Blink";
-                else if (mStr.includes("card")) m = "Card";
-                else if (mStr.includes("juice")) m = "Juice";
-                else if (mStr.includes("myt")) m = "MyT Money";
-                else if (mStr.includes("delivoo")) m = "Delivoo";
-                else if (mStr.includes("hungry")) m = "Hungry Dodo";
-                else m = "Cash";
+                    if (mStr.includes("blink")) m = "Blink";
+                    else if (mStr.includes("card")) m = "Card";
+                    else if (mStr.includes("juice")) m = "Juice";
+                    else if (mStr.includes("myt")) m = "MyT Money";
+                    else if (mStr.includes("delivoo")) m = "Delivoo";
+                    else if (mStr.includes("hungry")) m = "Hungry Dodo";
+                    else m = "Cash";
 
-                const amt = parseFloat(order.total || order.subtotal || order.amount || 0) || 0;
-                methodTotals[m] = (methodTotals[m] || 0) + amt;
-                grandTotal += amt;
-            });
-
-            const now = new Date();
-            const dayName = now.toLocaleDateString('en-US', { weekday: 'long' });
-            const dateStr = now.toLocaleDateString('en-GB');
-            const timeStr = now.toTimeString().split(' ')[0];
-            const cashierName = getActiveStaffDisplayName();
-            const morningStaff = localStorage.getItem('pos_morning_staff') || cashierName;
-
-            if (typeof closedShiftRecords !== 'undefined' && Array.isArray(closedShiftRecords)) {
-                closedShiftRecords.push({
-                    closedAt: now.toISOString(),
-                    date: dateStr,
-                    time: timeStr,
-                    outlet: currentOutletName,
-                    cashier: cashierName,
-                    transactionsCount: paidOrders.length,
-                    methodTotals,
-                    totalSales: grandTotal
+                    const amt = parseFloat(order.total || order.subtotal || order.amount || 0) || 0;
+                    methodTotals[m] = (methodTotals[m] || 0) + amt;
+                    grandTotal += amt;
                 });
-                localStorage.setItem('pos_closed_shift_records', JSON.stringify(closedShiftRecords));
-            }
 
-            const sheetPayload = {
-                day: dayName,
-                date: dateStr,
-                outlet: currentOutletName,
-                shiftId: morningStaff,
-                delivoo: methodTotals['Delivoo'],
-                hungryDodo: methodTotals['Hungry Dodo'],
-                juice: methodTotals['Juice'],
-                mytMoney: methodTotals['MyT Money'],
-                card: methodTotals['Card'],
-                blink: methodTotals['Blink'],
-                cash: methodTotals['Cash'],
-                totalSales: grandTotal,
-                closedBy: cashierName
-            };
+                const now = new Date();
+                const dayName = now.toLocaleDateString('en-US', { weekday: 'long' });
+                const dateStr = now.toLocaleDateString('en-GB');
+                const timeStr = now.toTimeString().split(' ')[0];
+                const cashierName = getActiveStaffDisplayName();
+                const morningStaff = localStorage.getItem('pos_morning_staff') || cashierName;
 
-            syncShiftToGoogleSheets(sheetPayload);
-            generateClosingShiftReport();
-
-            // Clear all shift data for the active outlet for tomorrow
-            placedOrders = [];
-            dailyBatchLogs = [];
-            selectedPlacedOrderId = null;
-
-            localStorage.removeItem(outletKey('pos_daily_sales_history', currentOutletName));
-            localStorage.removeItem(outletKey('pos_placed_orders', currentOutletName));
-            localStorage.removeItem(outletKey('pos_daily_batch_logs', currentOutletName));
-            localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
-            localStorage.removeItem(`pos_order_date::${currentOutletName}`);
-
-            // Delete this outlet's orders from Supabase so other devices don't pull them back
-            try {
-                const { data: cloudRows, error: fetchErr } = await supabaseClient
-                    .from('placed_orders')
-                    .select('id, outlet');
-
-                if (!fetchErr && Array.isArray(cloudRows)) {
-                    const idsToDelete = cloudRows
-                        .filter(row => {
-                            if (!row || row.id === undefined || row.id === null) return false;
-                            if (!row.outlet) return currentOutletName === 'Valentina';
-                            return normalizeOutletName(row.outlet) === currentOutletName;
-                        })
-                        .map(row => row.id);
-
-                    for (const rowId of idsToDelete) {
-                        await supabaseClient.from('placed_orders').delete().eq('id', rowId);
-                    }
+                if (typeof closedShiftRecords !== 'undefined' && Array.isArray(closedShiftRecords)) {
+                    closedShiftRecords.push({
+                        closedAt: now.toISOString(),
+                        date: dateStr,
+                        time: timeStr,
+                        outlet: currentOutletName,
+                        cashier: cashierName,
+                        transactionsCount: paidOrders.length,
+                        methodTotals,
+                        totalSales: grandTotal
+                    });
+                    localStorage.setItem('pos_closed_shift_records', JSON.stringify(closedShiftRecords));
                 }
-            } catch (err) {
-                console.error('Error clearing outlet orders from Supabase:', err);
-            }
 
-            // Reset UI across all views for the active outlet
-            const headerEl = document.getElementById('selectedOrderDetailsHeader');
-            const itemsEl = document.getElementById('selectedOrderItemsTable');
-            if (headerEl) headerEl.innerHTML = '<p style="color: #94a3b8; font-size: 0.85rem;">Select an order from the left to view details and settlement status.</p>';
-            if (itemsEl) itemsEl.innerHTML = '';
+                const sheetPayload = {
+                    day: dayName,
+                    date: dateStr,
+                    outlet: currentOutletName,
+                    shiftId: morningStaff,
+                    delivoo: methodTotals['Delivoo'],
+                    hungryDodo: methodTotals['Hungry Dodo'],
+                    juice: methodTotals['Juice'],
+                    mytMoney: methodTotals['MyT Money'],
+                    card: methodTotals['Card'],
+                    blink: methodTotals['Blink'],
+                    cash: methodTotals['Cash'],
+                    totalSales: grandTotal,
+                    closedBy: cashierName
+                };
 
-            if (typeof renderPlacedOrders === 'function') renderPlacedOrders();
-            if (typeof refreshReconData === 'function') refreshReconData();
-            if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
-            if (typeof renderBatchPrepUI === 'function') renderBatchPrepUI();
-            if (typeof initSalesDonutChart === 'function') {
-                const dashPane = document.getElementById('paneDashboard');
-                if (dashPane && dashPane.classList.contains('active')) {
+                syncShiftToGoogleSheets(sheetPayload);
+                generateClosingShiftReport();
+
+                // Clear all shift & sales data for the active outlet for tomorrow
+                placedOrders = [];
+                dailyBatchLogs = [];
+                selectedPlacedOrderId = null;
+
+                localStorage.removeItem(outletKey('pos_daily_sales_history', currentOutletName));
+                localStorage.removeItem(outletKey('pos_placed_orders', currentOutletName));
+                localStorage.removeItem(outletKey('pos_daily_batch_logs', currentOutletName));
+                localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
+                localStorage.removeItem(`pos_order_date::${currentOutletName}`);
+
+                // Delete this outlet's orders from Supabase so other devices don't pull them back
+                try {
+                    const { data: cloudRows, error: fetchErr } = await supabaseClient
+                        .from('placed_orders')
+                        .select('id, outlet');
+
+                    if (!fetchErr && Array.isArray(cloudRows)) {
+                        const idsToDelete = cloudRows
+                            .filter(row => {
+                                if (!row || row.id === undefined || row.id === null) return false;
+                                if (!row.outlet) return currentOutletName === 'Valentina';
+                                return normalizeOutletName(row.outlet) === currentOutletName;
+                            })
+                            .map(row => row.id);
+
+                        for (const rowId of idsToDelete) {
+                            await supabaseClient.from('placed_orders').delete().eq('id', rowId);
+                        }
+                    }
+                } catch (err) {
+                    console.error('Error clearing outlet orders from Supabase:', err);
+                }
+
+                // Reset UI across all views for the active outlet
+                const headerEl = document.getElementById('selectedOrderDetailsHeader');
+                const itemsEl = document.getElementById('selectedOrderItemsTable');
+                if (headerEl) headerEl.innerHTML = '<p style="color: #94a3b8; font-size: 0.85rem;">Select an order from the left to view details and settlement status.</p>';
+                if (itemsEl) itemsEl.innerHTML = '';
+
+                if (typeof renderPlacedOrders === 'function') renderPlacedOrders();
+                if (typeof refreshReconData === 'function') refreshReconData();
+                if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
+                if (typeof renderBatchPrepUI === 'function') renderBatchPrepUI();
+                if (typeof initSalesDonutChart === 'function') {
                     initSalesDonutChart();
                 }
-            }
 
-            showModal(
-                "Shift Closed",
-                `Shift closed for ${currentOutletName}.\nTotal Closed: Rs ${grandTotal.toFixed(2)}\nAll shift orders, recon totals, and batch prep logs have been cleared for tomorrow.`
-            );
-        }
-    );
-  }
+                showModal(
+                    "Shift Closed",
+                    `Shift closed for ${currentOutletName}.\nTotal Closed: Rs ${grandTotal.toFixed(2)}\nAll sales, recon totals, orders, and batch logs are cleared for tomorrow.`
+                );
+            }
+        );
+    }
+
     /* DONUT CHART & DASHBOARD METRICS */
     function updateDashboardMetrics() {
         const currentOutletName = getActiveOutlet();
@@ -3779,6 +3786,10 @@ function approveCloseShiftAndPrintReport() {
         const revenueEl = document.getElementById('dashRevenue');
         if (revenueEl) {
             revenueEl.innerText = `Rs ${todaysTotal.toFixed(2)}`;
+        }
+
+        if (typeof loadActiveOutletStaff === 'function') {
+            loadActiveOutletStaff();
         }
     }
 
@@ -3829,32 +3840,48 @@ function approveCloseShiftAndPrintReport() {
 
     async function resetAllSalesAndShiftData() {
         const currentOutletName = getActiveOutlet();
-        if (confirm(`Clear all sales data for ${currentOutletName}?`)) {
+        showModal("Reset Sales Data", `Clear all sales & shift data for ${currentOutletName}?`, true, async (confirmed) => {
+            if (!confirmed) return;
+
             localStorage.removeItem(outletKey('pos_daily_sales_history', currentOutletName));
             localStorage.removeItem(outletKey('pos_placed_orders', currentOutletName));
             localStorage.removeItem(outletKey('pos_daily_batch_logs', currentOutletName));
+            localStorage.removeItem(`pos_order_seq::${currentOutletName}`);
+            localStorage.removeItem(`pos_order_date::${currentOutletName}`);
+
             placedOrders = [];
             dailyBatchLogs = [];
+            selectedPlacedOrderId = null;
+
             try {
                 const { data: allRows } = await supabaseClient.from('placed_orders').select('id, outlet');
                 if (Array.isArray(allRows)) {
                     for (const row of allRows) {
                         if (!row.outlet || normalizeOutletName(row.outlet) === currentOutletName) {
-                            await supabaseClient.from('placed_orders').delete().eq('id', String(row.id));
+                            await supabaseClient.from('placed_orders').delete().eq('id', row.id);
                         }
                     }
                 }
             } catch (e) {
                 console.error('Supabase outlet reset error:', e);
             }
+
+            const headerEl = document.getElementById('selectedOrderDetailsHeader');
+            const itemsEl = document.getElementById('selectedOrderItemsTable');
+            if (headerEl) headerEl.innerHTML = '<p style="color: #94a3b8; font-size: 0.85rem;">Select an order from the left to view details.</p>';
+            if (itemsEl) itemsEl.innerHTML = '';
+
             if (typeof renderPlacedOrders === 'function') renderPlacedOrders();
             if (typeof refreshReconData === 'function') refreshReconData();
             if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
+            if (typeof renderBatchPrepUI === 'function') renderBatchPrepUI();
+            if (typeof initSalesDonutChart === 'function') initSalesDonutChart();
             if (typeof renderAdminSalesRecords === 'function') {
                 renderAdminSalesRecords('daily');
             }
-            alert(`Sales data reset for ${currentOutletName}.`);
-        }
+
+            showModal("Sales Reset", `All sales data has been cleared for ${currentOutletName}.`);
+        });
     }
 
     function createNewStaffMemberFromHome() {
