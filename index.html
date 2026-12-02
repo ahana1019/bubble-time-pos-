@@ -556,7 +556,6 @@
     for (const candidate of candidates) {
       if (!candidate) continue;
       const str = String(candidate).trim();
-      // Handle DD/MM/YYYY, HH:MM:SS or DD/MM/YYYY HH:MM:SS
       const slashMatch = str.match(
         /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
       );
@@ -588,7 +587,10 @@
     const closedAt = getShiftClosedAt(targetOutlet);
     if (!closedAt) return true;
     const orderMs = parseOrderTimestampMs(order);
-    if (!orderMs) return false;
+    if (!orderMs) {
+      const st = String(order.status || order.paymentStatus || '').toUpperCase();
+      return st === 'PAID' || st === 'COMPLETED';
+    }
     return orderMs > closedAt;
   }
 
@@ -616,9 +618,16 @@
     if (!order || !order.id) return false;
     if (isOrderClosedStatus(order)) return false;
     const normalizedTarget = normalizeOutletName(targetOutlet);
-    if (!order.outlet) return false;
-    if (normalizeOutletName(order.outlet) !== normalizedTarget) return false;
-    return isOrderAfterShiftClose(order, normalizedTarget);
+    const rowOutlet = order.outlet ? normalizeOutletName(order.outlet) : 'Valentina';
+    if (rowOutlet !== normalizedTarget) return false;
+    const closedAt = getShiftClosedAt(normalizedTarget);
+    if (!closedAt) return true;
+    const orderMs = parseOrderTimestampMs(order);
+    if (!orderMs) {
+      const st = String(order.status || order.paymentStatus || '').toUpperCase();
+      return st === 'PAID' || st === 'COMPLETED';
+    }
+    return orderMs > closedAt;
   }
 
   async function syncShiftCloseMarkerToCloud(targetOutlet, closedTimestampMs) {
@@ -831,15 +840,21 @@
         const outletRows = data.filter(row => {
           if (!row || !row.id) return false;
           if (isOrderClosedStatus(row)) return false;
-          // Strictly require matching outlet so untagged rows never duplicate across Mahebourge & Port Louis
-          if (!row.outlet) return false;
-          if (normalizeOutletName(row.outlet) !== targetOutlet) return false;
-          return isOrderAfterShiftClose(row, targetOutlet);
+          const rowOutlet = row.outlet ? normalizeOutletName(row.outlet) : 'Valentina';
+          if (rowOutlet !== targetOutlet) return false;
+          const closedAt = getShiftClosedAt(targetOutlet);
+          if (!closedAt) return true;
+          const orderMs = parseOrderTimestampMs(row);
+          if (!orderMs) {
+            const st = String(row.status || '').toUpperCase();
+            return st === 'PAID' || st === 'COMPLETED';
+          }
+          return orderMs > closedAt;
         });
 
         const mappedById = new Map();
         outletRows.forEach(row => {
-          const rowOutlet = normalizeOutletName(row.outlet);
+          const rowOutlet = row.outlet ? normalizeOutletName(row.outlet) : 'Valentina';
           mappedById.set(String(row.id), {
             id: String(row.id),
             cashier: row.cashier || 'Staff',
@@ -886,13 +901,11 @@
   async function deleteOutletOrdersFromSupabase(targetOutlet) {
     const normalizedTarget = normalizeOutletName(targetOutlet);
     try {
-      // 1. Mark matching orders CLOSED first so even if DELETE is restricted by RLS, no device ever loads them as active sales
       await supabaseClient
         .from('placed_orders')
         .update({ status: 'CLOSED' })
         .eq('outlet', normalizedTarget);
 
-      // 2. Also attempt physical deletion of rows for this outlet (and any legacy null-outlet rows)
       const { error: directErr } = await supabaseClient
         .from('placed_orders')
         .delete()
@@ -3843,10 +3856,8 @@
             async (confirmed) => {
                 if (!confirmed) return;
 
-                // 1. Print/show the closing shift report FIRST using the captured snapshot BEFORE clearing orders
                 generateClosingShiftReport(paidOrdersSnapshot, currentOutletName);
 
-                // 2. Lock and mark shift closed for this outlet
                 shiftCloseInProgress = true;
                 const closedTimestampMs = Date.now();
                 setShiftClosedAt(currentOutletName, closedTimestampMs);
@@ -3920,7 +3931,6 @@
 
                 syncShiftToGoogleSheets(sheetPayload);
 
-                // 3. Clear all local & outlet storage for this outlet
                 placedOrders = [];
                 dailyBatchLogs = [];
                 selectedPlacedOrderId = null;
@@ -3946,7 +3956,6 @@
                     initSalesDonutChart();
                 }
 
-                // 4. Sync shift closure marker + close/delete orders in Supabase so all devices reset to Rs 0.00
                 await syncShiftCloseMarkerToCloud(currentOutletName, closedTimestampMs);
                 await deleteOutletOrdersFromSupabase(currentOutletName);
                 shiftCloseInProgress = false;
